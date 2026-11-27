@@ -1,0 +1,27 @@
+{
+  "name": "brasshouse-backend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "next dev --hostname 127.0.0.1 --port 4000",
+    "build": "next build",
+    "start": "next start --hostname 127.0.0.1 --port 4000",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "next": "16.4.6",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "sharp": "0.35.5"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "typescript": "5.9.3"
+  },
+  "version": "0.1.0",
+  "engines": {
+    "node": ">=22.18.0"
+  }
+}
