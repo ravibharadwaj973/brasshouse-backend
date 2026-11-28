@@ -12,14 +12,25 @@ Run `npm run build` for production, then serve it with Next.js. Configure the st
 
 Set `FRONTEND_URL` and `ADMIN_URL` in the backend’s private environment to the exact origins of the deployed storefront and admin. When configured, browser checkout submissions and admin changes are checked against the corresponding origin. Keep MongoDB, Cloudinary, and admin password credentials in the backend environment. Set the public backend HTTPS origin as `BACKEND_URL` in the Production environment of each Vercel project, then redeploy each project so its same-origin proxy uses the new URL.
 
+Set `GEOAPIFY_API_KEY` in the backend environment to enable checkout address suggestions. The backend receives coordinates from shoppers who share their device location and looks up available street, city, state, and PIN information. Customers review and complete the delivery address before they order.
+
 The HTTP handlers are in `app/api/[...path]/route.ts` and the server contract is in `src/contracts.ts`. Coordinate API changes with both clients.
+
+## Health check
+
+`GET /api/health` returns HTTP `200` with `{"status":"ok","database":"connected"}` after the backend successfully pings MongoDB. It returns HTTP `503` with `{"status":"unavailable","database":"unavailable"}` if MongoDB is unavailable or unconfigured. Responses are served without caching or credentials.
+
+```bash
+curl -i http://127.0.0.1:4000/api/health
+curl -i https://api.jharavi.in/api/health
+```
 
 ## Public API on Ubuntu
 
 Keep the PM2 backend listening on `127.0.0.1:4000`. Point the API hostname’s DNS A record to the server’s public IP and allow inbound TCP ports 80 and 443 in the EC2 security group. Then run this on the server from the backend repository, using the full hostname:
 
 ```bash
-bash scripts/setup-nginx.sh api.yourdomain.com
+bash scripts/setup-nginx.sh api.jharavi.in
 ```
 
-The script checks the local catalog, configures the Nginx reverse proxy, and uses Certbot for HTTPS and the HTTP redirect. Follow Certbot’s prompts on first use. Verify the printed `https://…/api/products` URL, then use its base URL as the Vercel `BACKEND_URL`.
+The script checks the local catalog, configures the Nginx reverse proxy, and uses Certbot for HTTPS and the HTTP redirect. Follow Certbot’s prompts on first use. Once `https://api.jharavi.in/api/products` returns the catalog, set `BACKEND_URL=https://api.jharavi.in` in both Vercel projects.

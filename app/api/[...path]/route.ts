@@ -5,6 +5,7 @@ import { categories, createAdminSession, createCategory, deleteAdminSession, has
 import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "../../../src/product-photo";
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
 import { requireAppOrigin } from "../../../src/app-origin";
+import { reverseGeocode } from "../../../src/reverse-geocode";
 
 export const runtime = "nodejs";
 const sessionCookie = "pitalhouse_admin";
@@ -164,6 +165,10 @@ async function handle(request: NextRequest, { params }: { params: Promise<{ path
       return new NextResponse(new Uint8Array(photo), { headers: {
         "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
       } });
+    }
+    if (area === "delivery-address" && !section && method === "POST") {
+      requireAppOrigin(request, "FRONTEND_URL");
+      return reply(await reverseGeocode(deliveryLocation(await body(request, 1024))));
     }
     if (area === "orders" && !section && method === "POST") {
       requireAppOrigin(request, "FRONTEND_URL");

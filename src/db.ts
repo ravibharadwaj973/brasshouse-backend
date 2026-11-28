@@ -68,6 +68,11 @@ function store() {
   return cache.brasshouseMongo;
 }
 
+export async function pingDatabase() {
+  const { database } = await store();
+  await database.command({ ping: 1 }, { timeoutMS: 3000 });
+}
+
 export async function createAdminSession(token: string, expiresAt: Date) {
   const { database } = await store();
   await database.collection<SessionDocument>("sessions").insertOne({ _id: token, expiresAt });
