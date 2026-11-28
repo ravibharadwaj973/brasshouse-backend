@@ -1,16 +1,22 @@
-export const categories = ["Serveware", "Drinkware", "Puja", "Home & gifting"] as const;
-export type Category = typeof categories[number];
+export type CatalogCategory = { name: string; subcategories: string[] };
+export type ProductMedia = { kind: "image" | "video"; url: string };
 
 export type ProductInput = {
   name: string;
-  category: Category;
+  category: string;
+  subcategory?: string;
   description: string;
   price: number;
   stock: number;
   image: string;
+  media?: ProductMedia[];
+  displayPosition?: number | null;
   active: boolean;
 };
 export type Product = ProductInput & { id: string };
+
+export const inventoryActions = ["hide", "show", "sellOut", "clearSoldOut", "trash", "restore"] as const;
+export type InventoryAction = typeof inventoryActions[number];
 
 export const orderStatuses = ["Placed", "Confirmed", "Shipped", "Delivered", "Cancelled"] as const;
 export type OrderStatus = typeof orderStatuses[number];
@@ -22,6 +28,8 @@ export const transitions: Record<OrderStatus, readonly OrderStatus[]> = {
   Cancelled: [],
 };
 
+export type DeliveryLocation = { latitude: number; longitude: number; accuracy: number };
+
 export type Customer = {
   name: string;
   phone: string;
@@ -29,6 +37,7 @@ export type Customer = {
   city: string;
   state: string;
   pin: string;
+  location?: DeliveryLocation;
 };
 
 export type Order = {
@@ -48,10 +57,6 @@ const photoPrefix = "/api/product-photos/";
 export function uploadedPhotoId(image: string) {
   const id = image.slice(photoPrefix.length);
   return image.startsWith(photoPrefix) && photoIdPattern.test(id) ? id : undefined;
-}
-
-export function uploadedPhotoPath(id: string) {
-  return photoPrefix + id;
 }
 
 export function productImage(image: string) {

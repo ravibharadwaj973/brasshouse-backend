@@ -1,16 +1,19 @@
-import { createHash } from "node:crypto";
 import sharp from "sharp";
-import { photoLimit, uploadedPhotoPath } from "./contracts";
+import { photoLimit, type ProductMedia } from "./contracts";
 import { StoreError } from "./db";
 
-export async function readProductPhoto(request: Request) {
+export const galleryLimit = 8;
+export const videoLimit = 20 * 1024 * 1024;
+export const mediaLimit = 40 * 1024 * 1024;
+
+export async function readProductMedia(request: Request) {
   // The browser can only send this header cross-origin after a successful CORS preflight.
   if (request.headers.get("x-brasshouse-upload") !== "product-photo") {
     throw new StoreError("Invalid photo upload request.", 403);
   }
-  const limit = photoLimit + 64 * 1024;
+  const limit = mediaLimit + 64 * 1024;
   if (Number(request.headers.get("content-length")) > limit) {
-    throw new StoreError("Choose a photo that is 8 MB or smaller.", 413);
+    throw new StoreError("Upload up to 40 MB at a time.", 413);
   }
   const reader = request.body?.getReader();
   if (!reader) throw new StoreError("Choose a product photo.");
@@ -22,7 +25,7 @@ export async function readProductPhoto(request: Request) {
     length += chunk.value.byteLength;
     if (length > limit) {
       await reader.cancel().catch(() => {});
-      throw new StoreError("Choose a photo that is 8 MB or smaller.", 413);
+      throw new StoreError("Upload up to 40 MB at a time.", 413);
     }
     chunks.push(chunk.value);
   }
@@ -35,10 +38,24 @@ export async function readProductPhoto(request: Request) {
   } catch {
     throw new StoreError("The photo upload could not be read. Choose the file again.");
   }
-  const file = fields.get("photo");
   const data = fields.get("product");
-  if (!file || typeof file === "string" || !file.size || typeof data !== "string") {
-    throw new StoreError("Choose a product photo.");
+  const legacy = fields.get("photo");
+  const files = fields.getAll("mediaFiles");
+  if (typeof data !== "string" || (legacy && files.length) || files.length > galleryLimit) {
+    throw new StoreError("Review the product media and try again.");
+  }
+  return { data, files: legacy ? [legacy] : files, legacy: Boolean(legacy) };
+}
+
+export async function prepareMediaFile(file: FormDataEntryValue | undefined, kind: ProductMedia["kind"]) {
+  if (!file || typeof file === "string" || !file.size) throw new StoreError("Choose a valid media file.");
+  if (kind === "video") {
+    if (file.size > videoLimit) throw new StoreError("Choose a video that is 20 MB or smaller.", 413);
+    const video = Buffer.from(await file.arrayBuffer());
+    const isMp4 = file.type === "video/mp4" && video.toString("ascii", 4, 8) === "ftyp";
+    const isWebm = file.type === "video/webm" && video.subarray(0, 4).equals(Buffer.from([0x1a, 0x45, 0xdf, 0xa3]));
+    if (!isMp4 && !isWebm) throw new StoreError("Choose a valid MP4 or WebM video.", 415);
+    return video;
   }
   if (file.size > photoLimit) throw new StoreError("Choose a photo that is 8 MB or smaller.", 413);
 
@@ -51,6 +68,5 @@ export async function readProductPhoto(request: Request) {
   } catch {
     throw new StoreError("Choose a valid JPEG, PNG or WebP photo under 40 megapixels.", 415);
   }
-  const id = createHash("sha256").update(photo).digest("hex") + ".webp";
-  return { data, photo, image: uploadedPhotoPath(id) };
+  return photo;
 }

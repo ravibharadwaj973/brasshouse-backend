@@ -1,8 +1,9 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
-import { categories, orderStatuses, photoIdPattern, productImage, type Category, type Customer, type OrderStatus, type ProductInput } from "../../../src/contracts";
-import { db, orders, placeOrder, productPhoto, products, saveProduct, setOrderStatus, StoreError } from "../../../src/db";
-import { readProductPhoto } from "../../../src/product-photo";
+import { inventoryActions, orderStatuses, photoIdPattern, productImage, type Customer, type DeliveryLocation, type InventoryAction, type OrderStatus, type ProductInput, type ProductMedia } from "../../../src/contracts";
+import { categories, createAdminSession, createCategory, deleteAdminSession, hasAdminSession, orders, placeOrder, productPhoto, products, reorderProducts, saveProduct, setOrderStatus, StoreError, updateProductAvailability } from "../../../src/db";
+import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "../../../src/product-photo";
+import { uploadProductMedia } from "../../../src/cloudinary-photo";
 
 export const runtime = "nodejs";
 const sessionCookie = "pitalhouse_admin";
@@ -25,12 +26,12 @@ function integer(value: unknown, label: string, min: number, max: number) {
   }
   return value;
 }
-async function body(request: NextRequest) {
+async function body(request: NextRequest, limit = 32_000) {
   if (request.headers.get("content-type")?.split(";")[0] !== "application/json") {
     throw new StoreError("Expected JSON.", 415);
   }
   const raw = await request.text();
-  if (raw.length > 32_000) throw new StoreError("Request is too large.", 413);
+  if (raw.length > limit) throw new StoreError("Request is too large.", 413);
   return parseObject(raw);
 }
 function parseObject(raw: string) {
@@ -38,26 +39,77 @@ function parseObject(raw: string) {
 }
 async function productBody(request: NextRequest) {
   if (request.headers.get("content-type")?.startsWith("multipart/form-data;")) {
-    const { data, photo, image } = await readProductPhoto(request);
-    return { data: { ...parseObject(data), image } as Record<string, unknown>, photo };
+    const { data, files, legacy } = await readProductMedia(request);
+    const product = parseObject(data);
+    return { data: legacy ? { ...product, media: [{ kind: "image", upload: 0 }] } : product, files };
   }
   return { data: await body(request) };
 }
-function productInput(data: Record<string, unknown>): ProductInput {
-  const category = data.category as Category;
-  if (!categories.includes(category)) throw new StoreError("Choose a category.");
-  const image = field(data.image, "product image", 1000);
-  if (!productImage(image)) throw new StoreError("Use an HTTPS image URL or a local /images/ path.");
+async function productGallery(value: unknown, files: FormDataEntryValue[]): Promise<ProductMedia[]> {
+  if (!Array.isArray(value) || !value.length || value.length > galleryLimit) {
+    throw new StoreError("Add a photo and up to eight media items per product.");
+  }
+  if (files.reduce((size, file) => size + (typeof file === "string" ? 0 : file.size), 0) > mediaLimit) {
+    throw new StoreError("Upload up to 40 MB at a time.", 413);
+  }
+  const used = new Set<number>();
+  const gallery: (ProductMedia | { kind: ProductMedia["kind"]; bytes: Buffer })[] = [];
+  for (const item of value) {
+    const { kind, upload, url } = object(item);
+    if (kind !== "image" && kind !== "video") throw new StoreError("Choose a photo or video.");
+    if (upload !== undefined) {
+      const index = integer(upload, "media file reference", 0, files.length - 1);
+      if (used.has(index)) throw new StoreError("Each media file must have its own gallery entry.");
+      used.add(index);
+      gallery.push({ kind, bytes: await prepareMediaFile(files[index], kind) });
+    } else {
+      const source = field(url, "media URL", 1000);
+      const allowed = productImage(source);
+      if (!allowed || (kind === "video" && !allowed.startsWith("https://"))) throw new StoreError("Choose a valid media URL.");
+      gallery.push({ kind, url: allowed });
+    }
+  }
+  if (used.size !== files.length) throw new StoreError("Some media files are missing gallery entries.");
+  if (!gallery.some(({ kind }) => kind === "image")) throw new StoreError("Add at least one photo for the product cover.");
+  const resolved: ProductMedia[] = [];
+  for (const item of gallery) {
+    const url = "bytes" in item ? await uploadProductMedia(item.bytes, item.kind) : item.url;
+    resolved.push({ kind: item.kind, url });
+  }
+  return resolved;
+}
+async function productInput(data: Record<string, unknown>, files: FormDataEntryValue[] = []): Promise<ProductInput> {
+  const categoryName = field(data.category, "category", 60);
+  const category = (await categories()).find((entry) => entry.name === categoryName);
+  if (!category) throw new StoreError("Choose a category.");
+  const subcategory = data.subcategory === undefined || data.subcategory === "" ? undefined : field(data.subcategory, "subcategory", 60);
+  if (subcategory && !category.subcategories.includes(subcategory)) throw new StoreError("Choose a subcategory from the selected category.");
   if (typeof data.active !== "boolean") throw new StoreError("Choose a visibility setting.");
-  return {
-    name: field(data.name, "product name", 90), category,
+  const input = {
+    name: field(data.name, "product name", 90), category: category.name, ...(subcategory ? { subcategory } : {}),
     description: field(data.description, "description", 1200),
     price: integer(data.price, "price in whole rupees", 1, 10_000_000),
     stock: integer(data.stock, "stock quantity", 0, 1_000_000),
-    image, active: data.active,
+    active: data.active,
+    ...(data.displayPosition === undefined ? {} : {
+      displayPosition: data.displayPosition === null ? null : integer(data.displayPosition, "display position", 1, 1_000_000),
+    }),
   };
+  const media = data.media === undefined && !files.length ? undefined : await productGallery(data.media, files);
+  const image = media?.find(({ kind }) => kind === "image")?.url ?? field(data.image, "product image", 1000);
+  if (!productImage(image)) throw new StoreError("Use an HTTPS image URL or a local /images/ path.");
+  return { ...input, image, ...(media ? { media } : {}) };
 }
-function checkout(data: Record<string, unknown>) {
+function deliveryLocation(value: unknown): DeliveryLocation {
+  const { latitude, longitude, accuracy } = object(value);
+  if (typeof latitude !== "number" || !Number.isFinite(latitude) || Math.abs(latitude) > 90 ||
+      typeof longitude !== "number" || !Number.isFinite(longitude) || Math.abs(longitude) > 180 ||
+      typeof accuracy !== "number" || !Number.isFinite(accuracy) || accuracy < 0) {
+    throw new StoreError("The delivery location is invalid. Try again or enter your address manually.");
+  }
+  return { latitude, longitude, accuracy };
+}
+async function checkout(data: Record<string, unknown>) {
   const address = object(data.customer);
   const customer: Customer = {
     name: field(address.name, "full name", 90, 2),
@@ -67,6 +119,7 @@ function checkout(data: Record<string, unknown>) {
     state: field(address.state, "state", 80),
     pin: field(address.pin, "PIN code", 6),
   };
+  if (address.location !== undefined) customer.location = deliveryLocation(address.location);
   if (!/^(?:\+91)?[6-9]\d{9}$/.test(customer.phone.replace(/[\s-]/g, ""))) {
     throw new StoreError("Enter a valid Indian mobile number.");
   }
@@ -85,12 +138,12 @@ function checkout(data: Record<string, unknown>) {
   const key = field(data.requestKey, "checkout reference", 36, 36);
   if (!/^[a-f0-9-]{36}$/i.test(key)) throw new StoreError("Invalid checkout reference.");
   const expectedTotal = integer(data.expectedTotal, "order total", 1, Number.MAX_SAFE_INTEGER);
-  const { id, total, payment } = placeOrder(key, customer, lines, expectedTotal);
+  const { id, total, payment } = await placeOrder(key, customer, lines, expectedTotal);
   return { id, total, payment };
 }
-function requireAdmin(request: NextRequest) {
+async function requireAdmin(request: NextRequest) {
   const value = request.cookies.get(sessionCookie)?.value;
-  if (!value || !db().prepare("SELECT 1 FROM sessions WHERE token = ? AND expires > ?").get(hash(value).toString("hex"), Date.now())) {
+  if (!value || !await hasAdminSession(hash(value).toString("hex"))) {
     throw new StoreError("Sign in to continue.", 401);
   }
 }
@@ -102,15 +155,16 @@ async function handle(request: NextRequest, { params }: { params: Promise<{ path
     const [area, section, id, ...rest] = (await params).path;
     const method = request.method;
     if (rest.length) throw new StoreError("Not found.", 404);
-    if (area === "products" && !section && method === "GET") return reply(products());
+    if (area === "categories" && !section && method === "GET") return reply(await categories());
+    if (area === "products" && !section && method === "GET") return reply(await products());
     if (area === "product-photos" && section && !id && method === "GET" && photoIdPattern.test(section)) {
-      const photo = productPhoto(section);
+      const photo = await productPhoto(section);
       if (!photo) throw new StoreError("Photo not found.", 404);
       return new NextResponse(new Uint8Array(photo), { headers: {
         "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
       } });
     }
-    if (area === "orders" && !section && method === "POST") return reply(checkout(await body(request)), 201);
+    if (area === "orders" && !section && method === "POST") return reply(await checkout(await body(request)), 201);
     if (area !== "admin") throw new StoreError("Not found.", 404);
 
     const secure = request.nextUrl.protocol === "https:" || process.env.ADMIN_SECURE_COOKIE === "true";
@@ -121,40 +175,68 @@ async function handle(request: NextRequest, { params }: { params: Promise<{ path
       const input = field((await body(request)).password, "password", 300);
       if (!timingSafeEqual(hash(input), hash(password))) throw new StoreError("Incorrect password.", 401);
       const token = randomBytes(32).toString("hex");
-      const database = db();
-      database.prepare("DELETE FROM sessions WHERE expires <= ?").run(Date.now());
-      database.prepare("INSERT INTO sessions VALUES (?, ?)").run(hash(token).toString("hex"), Date.now() + sessionDuration * 1000);
+      await createAdminSession(hash(token).toString("hex"), new Date(Date.now() + sessionDuration * 1000));
       const response = reply({ signedIn: true });
       response.cookies.set(sessionCookie, token, { ...cookie, maxAge: sessionDuration });
       return response;
     }
-    requireAdmin(request);
+    await requireAdmin(request);
+    if (section === "categories" && !id && method === "POST") {
+      const data = await body(request);
+      const name = field(data.name, "category name", 60).replace(/\s+/g, " ");
+      const parent = data.parent === undefined ? undefined : field(data.parent, "parent category", 60);
+      await createCategory(name, parent);
+      return reply({ name }, 201);
+    }
     if (section === "session" && !id && method === "DELETE") {
       const token = request.cookies.get(sessionCookie)!.value;
-      db().prepare("DELETE FROM sessions WHERE token = ?").run(hash(token).toString("hex"));
+      await deleteAdminSession(hash(token).toString("hex"));
       const response = reply({ signedIn: false });
       response.cookies.set(sessionCookie, "", { ...cookie, maxAge: 0 });
       return response;
     }
-    if (section === "products" && !id && method === "GET") return reply(products(true));
+    if (section === "products" && !id && method === "GET") return reply(await products(true));
+    if (section === "product-order" && !id && method === "PUT") {
+      const { items } = await body(request, 1_000_000);
+      if (!Array.isArray(items) || !items.length) throw new StoreError("Choose products to reorder.");
+      const positions = items.map((value) => {
+        const { id, previousPosition } = object(value);
+        return {
+          id: field(id, "product ID", 60),
+          previousPosition: previousPosition === null ? null : integer(previousPosition, "previous position", 1, 1_000_000),
+        };
+      });
+      if (new Set(positions.map(({ id }) => id)).size !== positions.length) {
+        throw new StoreError("Each product must appear once.");
+      }
+      await reorderProducts(positions);
+      return reply({ saved: true });
+    }
     if (section === "products" && !id && method === "POST") {
-      const { data, photo } = await productBody(request);
-      return reply(saveProduct(productInput(data), undefined, undefined, photo), 201);
+      const { data, files } = await productBody(request);
+      return reply(await saveProduct(await productInput(data, files)), 201);
     }
     if (section === "products" && id && method === "PUT") {
-      const { data, photo } = await productBody(request);
-      return reply(saveProduct(productInput(data), id, integer(data.expectedStock, "previous stock", 0, Number.MAX_SAFE_INTEGER), photo));
+      const { data, files } = await productBody(request);
+      const expectedStock = integer(data.expectedStock, "previous stock", 0, Number.MAX_SAFE_INTEGER);
+      return reply(await saveProduct(await productInput(data, files), id, expectedStock));
     }
-    if (section === "orders" && !id && method === "GET") return reply(orders());
+    if (section === "products" && id && method === "PATCH") {
+      const action = (await body(request)).action as InventoryAction;
+      if (!inventoryActions.includes(action)) throw new StoreError("Choose a product status action.");
+      await updateProductAvailability(id, action);
+      return reply({ saved: true });
+    }
+    if (section === "orders" && !id && method === "GET") return reply(await orders());
     if (section === "orders" && id && method === "PATCH") {
       const status = (await body(request)).status as OrderStatus;
       if (!orderStatuses.includes(status)) throw new StoreError("Choose an order status.");
-      return reply(setOrderStatus(id, status));
+      return reply(await setOrderStatus(id, status));
     }
     throw new StoreError("Not found.", 404);
   } catch (error) {
     if (error instanceof StoreError) return reply({ error: error.message }, error.status);
-    console.error(error);
+    console.error("Store API request failed.", error instanceof Error ? error.name : "Unknown error");
     return reply({ error: "Something went wrong. Please try again." }, 500);
   }
 }
