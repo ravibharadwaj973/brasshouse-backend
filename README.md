@@ -10,4 +10,6 @@ New product photos are validated and resized to WebP. Photos and MP4 or WebM pro
 
 Run `npm run build` for production, then serve it with Next.js. Configure the storefront and admin to proxy their respective API paths to this service. Protect the admin endpoint with access controls and login rate limiting for public hosting. Set `ADMIN_SECURE_COOKIE=true` when the admin uses HTTPS through a TLS-terminating proxy.
 
+Set `FRONTEND_URL` and `ADMIN_URL` in the backend’s private environment to the exact origins of the deployed storefront and admin. When configured, browser checkout submissions and admin changes are checked against the corresponding origin. Keep MongoDB, Cloudinary, and admin password credentials in the backend environment. Set the public backend HTTPS origin as `BACKEND_URL` in the Production environment of each Vercel project, then redeploy each project so its same-origin proxy uses the new URL.
+
 The HTTP handlers are in `app/api/[...path]/route.ts` and the server contract is in `src/contracts.ts`. Coordinate API changes with both clients.

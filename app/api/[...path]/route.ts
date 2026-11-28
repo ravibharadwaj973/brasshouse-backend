@@ -4,6 +4,7 @@ import { inventoryActions, orderStatuses, photoIdPattern, productImage, type Cus
 import { categories, createAdminSession, createCategory, deleteAdminSession, hasAdminSession, orders, placeOrder, productPhoto, products, reorderProducts, saveProduct, setOrderStatus, StoreError, updateProductAvailability } from "../../../src/db";
 import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "../../../src/product-photo";
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
+import { requireAppOrigin } from "../../../src/app-origin";
 
 export const runtime = "nodejs";
 const sessionCookie = "pitalhouse_admin";
@@ -164,9 +165,13 @@ async function handle(request: NextRequest, { params }: { params: Promise<{ path
         "Content-Type": "image/webp", "Cache-Control": "public, max-age=31536000, immutable", "X-Content-Type-Options": "nosniff",
       } });
     }
-    if (area === "orders" && !section && method === "POST") return reply(await checkout(await body(request)), 201);
+    if (area === "orders" && !section && method === "POST") {
+      requireAppOrigin(request, "FRONTEND_URL");
+      return reply(await checkout(await body(request)), 201);
+    }
     if (area !== "admin") throw new StoreError("Not found.", 404);
 
+    if (method !== "GET") requireAppOrigin(request, "ADMIN_URL");
     const secure = request.nextUrl.protocol === "https:" || process.env.ADMIN_SECURE_COOKIE === "true";
     const cookie = { httpOnly: true, sameSite: "strict" as const, secure, path: "/api/admin" };
     if (section === "session" && !id && method === "POST") {
