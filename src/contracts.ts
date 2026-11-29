@@ -9,6 +9,7 @@ export type ProductInput = {
   size?: string;
   price: number;
   originalPrice?: number | null;
+  bestseller?: boolean;
   stock: number;
   image: string;
   media?: ProductMedia[];

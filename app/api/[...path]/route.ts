@@ -89,6 +89,8 @@ async function productInput(data: Record<string, unknown>, files: FormDataEntryV
   const subcategory = data.subcategory === undefined || data.subcategory === "" ? undefined : field(data.subcategory, "subcategory", 60);
   if (subcategory && !category.subcategories.includes(subcategory)) throw new StoreError("Choose a subcategory from the selected category.");
   if (typeof data.active !== "boolean") throw new StoreError("Choose a visibility setting.");
+  const { bestseller } = data;
+  if (bestseller !== undefined && typeof bestseller !== "boolean") throw new StoreError("Choose a valid bestseller setting.");
   const price = integer(data.price, "current price in whole rupees", 1, 10_000_000);
   const originalPrice = data.originalPrice == null
     ? data.originalPrice
@@ -102,6 +104,7 @@ async function productInput(data: Record<string, unknown>, files: FormDataEntryV
     ...(data.size === undefined ? {} : { size: field(data.size, "size", 120, 0) }),
     price,
     ...(originalPrice === undefined ? {} : { originalPrice }),
+    ...(bestseller === undefined ? {} : { bestseller }),
     stock: integer(data.stock, "stock quantity", 0, 1_000_000),
     active: data.active,
     ...(data.displayPosition === undefined ? {} : {
