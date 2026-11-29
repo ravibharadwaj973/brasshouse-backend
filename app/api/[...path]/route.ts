@@ -1,4 +1,3 @@
-import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import { inventoryActions, orderStatuses, photoIdPattern, productImage, type Customer, type DeliveryLocation, type InventoryAction, type OrderStatus, type ProductInput, type ProductMedia } from "../../../src/contracts";
 import { categories, createAdminSession, createCategory, deleteAdminSession, hasAdminSession, orders, placeOrder, productPhoto, products, reorderProducts, saveProduct, setOrderStatus, StoreError, updateProductAvailability } from "../../../src/db";
@@ -6,18 +5,18 @@ import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "..
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
 import { withAppCors } from "../../../src/app-origin";
 import { reverseGeocode } from "../../../src/reverse-geocode";
+import { newSessionToken, sessionCookie, sessionDuration, sessionTokenId, sessionTokenPattern, verifyAdminPassword } from "../../../src/admin-auth";
+import { rateLimit, readRequestBytes } from "../../../src/request-security";
 
 export const runtime = "nodejs";
-const sessionCookie = "pitalhouse_admin";
-const sessionDuration = 8 * 60 * 60;
-const hash = (value: string) => createHash("sha256").update(value).digest();
+let activeUpload = false;
 
 function object(value: unknown): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new StoreError("Invalid request.");
   return value as Record<string, unknown>;
 }
 function field(value: unknown, label: string, max: number, min = 1) {
-  if (typeof value !== "string" || value.trim().length < min || value.trim().length > max) {
+  if (typeof value !== "string" || value.trim().length < min || value.trim().length > max || /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/.test(value)) {
     throw new StoreError("Enter a valid " + label + ".");
   }
   return value.trim();
@@ -29,18 +28,21 @@ function integer(value: unknown, label: string, min: number, max: number) {
   return value;
 }
 async function body(request: NextRequest, limit = 32_000) {
-  if (request.headers.get("content-type")?.split(";")[0] !== "application/json") {
+  if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
     throw new StoreError("Expected JSON.", 415);
   }
-  const raw = await request.text();
-  if (raw.length > limit) throw new StoreError("Request is too large.", 413);
-  return parseObject(raw);
+  const bytes = await readRequestBytes(request, limit);
+  return parseObject(bytes);
 }
-function parseObject(raw: string) {
-  try { return object(JSON.parse(raw)); } catch { throw new StoreError("Invalid request."); }
+function parseObject(raw: string | Uint8Array) {
+  try {
+    const text = typeof raw === "string" ? raw : new TextDecoder("utf-8", { fatal: true }).decode(raw);
+    return object(JSON.parse(text));
+  } catch { throw new StoreError("Invalid request."); }
 }
+const isUpload = (request: Request) => request.headers.get("content-type")?.toLowerCase().startsWith("multipart/form-data;");
 async function productBody(request: NextRequest) {
-  if (request.headers.get("content-type")?.startsWith("multipart/form-data;")) {
+  if (isUpload(request)) {
     const { data, files, legacy } = await readProductMedia(request);
     const product = parseObject(data);
     return { data: legacy ? { ...product, media: [{ kind: "image", upload: 0 }] } : product, files };
@@ -138,19 +140,20 @@ async function checkout(data: Record<string, unknown>) {
     lines.set(id, quantity);
   }
   const key = field(data.requestKey, "checkout reference", 36, 36);
-  if (!/^[a-f0-9-]{36}$/i.test(key)) throw new StoreError("Invalid checkout reference.");
+  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(key)) throw new StoreError("Invalid checkout reference.");
   const expectedTotal = integer(data.expectedTotal, "order total", 1, Number.MAX_SAFE_INTEGER);
   const { id, total, payment } = await placeOrder(key, customer, lines, expectedTotal);
   return { id, total, payment };
 }
 async function requireAdmin(request: NextRequest) {
   const value = request.cookies.get(sessionCookie)?.value;
-  if (!value || !await hasAdminSession(hash(value).toString("hex"))) {
+  if (!value || !sessionTokenPattern.test(value) || !await hasAdminSession(sessionTokenId(value))) {
     throw new StoreError("Sign in to continue.", 401);
   }
+  return value;
 }
-function reply(value: unknown, status = 200) {
-  return NextResponse.json(value, { status, headers: { "Cache-Control": "no-store" } });
+function reply(value: unknown, status = 200, headers?: Record<string, string>) {
+  return NextResponse.json(value, { status, headers: { "Cache-Control": "no-store", ...headers } });
 }
 async function handle(request: NextRequest, path: string[]) {
   try {
@@ -174,20 +177,26 @@ async function handle(request: NextRequest, path: string[]) {
     }
     if (area !== "admin") throw new StoreError("Not found.", 404);
 
-    const secure = request.nextUrl.protocol === "https:" || process.env.ADMIN_SECURE_COOKIE === "true";
+    if (method !== "GET" && request.headers.get("x-brasshouse-csrf") !== "1") {
+      throw new StoreError("Refresh the admin page and try again.", 403);
+    }
+    const secure = process.env.NODE_ENV === "production" || request.nextUrl.protocol === "https:" || process.env.ADMIN_SECURE_COOKIE === "true";
     const cookie = { httpOnly: true, sameSite: "strict" as const, secure, path: "/api/admin" };
     if (section === "session" && !id && method === "POST") {
-      const password = process.env.ADMIN_PASSWORD;
-      if (!password) throw new StoreError("Set ADMIN_PASSWORD in the backend environment to enable sign-in.", 503);
-      const input = field((await body(request)).password, "password", 300);
-      if (!timingSafeEqual(hash(input), hash(password))) throw new StoreError("Incorrect password.", 401);
-      const token = randomBytes(32).toString("hex");
-      await createAdminSession(hash(token).toString("hex"), new Date(Date.now() + sessionDuration * 1000));
+      const input = (await body(request, 4096)).password;
+      if (typeof input !== "string" || !input.length || input.length > 300 || /[\r\n\0]/.test(input)) {
+        throw new StoreError("Incorrect password.", 401);
+      }
+      const valid = await verifyAdminPassword(input);
+      if (valid === undefined) return reply({ error: "Sign-in is busy. Try again shortly." }, 429, { "Retry-After": "2" });
+      if (!valid) throw new StoreError("Incorrect password.", 401);
+      const token = newSessionToken();
+      await createAdminSession(sessionTokenId(token), new Date(Date.now() + sessionDuration * 1000));
       const response = reply({ signedIn: true });
       response.cookies.set(sessionCookie, token, { ...cookie, maxAge: sessionDuration });
       return response;
     }
-    await requireAdmin(request);
+    const session = await requireAdmin(request);
     if (section === "categories" && !id && method === "POST") {
       const data = await body(request);
       const name = field(data.name, "category name", 60).replace(/\s+/g, " ");
@@ -196,8 +205,7 @@ async function handle(request: NextRequest, path: string[]) {
       return reply({ name }, 201);
     }
     if (section === "session" && !id && method === "DELETE") {
-      const token = request.cookies.get(sessionCookie)!.value;
-      await deleteAdminSession(hash(token).toString("hex"));
+      await deleteAdminSession(sessionTokenId(session));
       const response = reply({ signedIn: false });
       response.cookies.set(sessionCookie, "", { ...cookie, maxAge: 0 });
       return response;
@@ -219,14 +227,17 @@ async function handle(request: NextRequest, path: string[]) {
       await reorderProducts(positions);
       return reply({ saved: true });
     }
-    if (section === "products" && !id && method === "POST") {
-      const { data, files } = await productBody(request);
-      return reply(await saveProduct(await productInput(data, files)), 201);
-    }
-    if (section === "products" && id && method === "PUT") {
-      const { data, files } = await productBody(request);
-      const expectedStock = integer(data.expectedStock, "previous stock", 0, Number.MAX_SAFE_INTEGER);
-      return reply(await saveProduct(await productInput(data, files), id, expectedStock));
+    if (section === "products" && ((!id && method === "POST") || (id && method === "PUT"))) {
+      const upload = isUpload(request);
+      if (upload && activeUpload) return reply({ error: "An upload is already in progress. Try again shortly." }, 429, { "Retry-After": "5" });
+      if (upload) activeUpload = true;
+      try {
+        const { data, files } = await productBody(request);
+        const expectedStock = id ? integer(data.expectedStock, "previous stock", 0, Number.MAX_SAFE_INTEGER) : undefined;
+        return reply(await saveProduct(await productInput(data, files), id, expectedStock), id ? 200 : 201);
+      } finally {
+        if (upload) activeUpload = false;
+      }
     }
     if (section === "products" && id && method === "PATCH") {
       const action = (await body(request)).action as InventoryAction;
@@ -251,7 +262,10 @@ async function route(request: NextRequest, { params }: { params: Promise<{ path:
   const { path } = await params;
   const area = path[0];
   const scope = area === "admin" ? "admin" : area === "orders" || area === "delivery-address" ? "storefront" : "public";
-  return withAppCors(request, scope, () => handle(request, path));
+  const action = area === "admin"
+    ? path[1] === "session" && request.method === "POST" ? "login" : isUpload(request) ? "upload" : "admin"
+    : area === "orders" ? "order" : area === "delivery-address" ? "address" : "read";
+  return withAppCors(request, scope, async () => rateLimit(request, action) ?? handle(request, path));
 }
 
 export { route as GET, route as POST, route as PUT, route as PATCH, route as DELETE, route as OPTIONS };

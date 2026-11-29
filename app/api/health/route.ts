@@ -1,5 +1,6 @@
 import { pingDatabase } from "../../../src/db";
 import { withAppCors } from "../../../src/app-origin";
+import { rateLimit } from "../../../src/request-security";
 
 export const runtime = "nodejs";
 
@@ -15,7 +16,7 @@ async function checkHealth() {
 }
 
 function route(request: Request) {
-  return withAppCors(request, "public", checkHealth);
+  return withAppCors(request, "public", async () => rateLimit(request, "health") ?? checkHealth());
 }
 
 export { route as GET, route as OPTIONS };

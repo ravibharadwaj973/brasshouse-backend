@@ -1,6 +1,7 @@
 import sharp from "sharp";
 import { photoLimit, type ProductMedia } from "./contracts";
 import { StoreError } from "./db";
+import { readRequestBytes } from "./request-security";
 
 export const galleryLimit = 8;
 export const videoLimit = 20 * 1024 * 1024;
@@ -12,27 +13,11 @@ export async function readProductMedia(request: Request) {
     throw new StoreError("Invalid photo upload request.", 403);
   }
   const limit = mediaLimit + 64 * 1024;
-  if (Number(request.headers.get("content-length")) > limit) {
-    throw new StoreError("Upload up to 40 MB at a time.", 413);
-  }
-  const reader = request.body?.getReader();
-  if (!reader) throw new StoreError("Choose a product photo.");
-  const chunks: Uint8Array[] = [];
-  let length = 0;
-  for (;;) {
-    const chunk = await reader.read();
-    if (chunk.done) break;
-    length += chunk.value.byteLength;
-    if (length > limit) {
-      await reader.cancel().catch(() => {});
-      throw new StoreError("Upload up to 40 MB at a time.", 413);
-    }
-    chunks.push(chunk.value);
-  }
+  const bytes = await readRequestBytes(request, limit, "Upload up to 40 MB at a time.");
 
   let fields: FormData;
   try {
-    fields = await new Response(new Uint8Array(Buffer.concat(chunks)), {
+    fields = await new Response(new Uint8Array(bytes), {
       headers: { "Content-Type": request.headers.get("content-type")! },
     }).formData();
   } catch {
@@ -41,7 +26,10 @@ export async function readProductMedia(request: Request) {
   const data = fields.get("product");
   const legacy = fields.get("photo");
   const files = fields.getAll("mediaFiles");
-  if (typeof data !== "string" || (legacy && files.length) || files.length > galleryLimit) {
+  if (typeof data !== "string" || Buffer.byteLength(data) > 32_000 || fields.getAll("product").length !== 1 ||
+      fields.getAll("photo").length > 1 || [...fields.keys()].some((key) => !["product", "photo", "mediaFiles"].includes(key)) ||
+      (legacy !== null && (typeof legacy === "string" || files.length > 0)) ||
+      files.length > galleryLimit || files.some((file) => typeof file === "string")) {
     throw new StoreError("Review the product media and try again.");
   }
   return { data, files: legacy ? [legacy] : files, legacy: Boolean(legacy) };

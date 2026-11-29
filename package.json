@@ -6,9 +6,11 @@
     "dev": "next dev --hostname 127.0.0.1 --port 4000",
     "build": "next build",
     "start": "next start --hostname 127.0.0.1 --port 4000",
-    "check": "tsc --noEmit"
+    "check": "tsc --noEmit",
+    "hash-admin-password": "node scripts/hash-admin-password.mjs"
   },
   "dependencies": {
+    "@node-rs/argon2": "^2.2.2",
     "cloudinary": "^2.11.0",
     "mongodb": "^7.9.1",
     "next": "16.4.6",
