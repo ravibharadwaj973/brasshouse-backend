@@ -1,8 +1,9 @@
 import { pingDatabase } from "../../../src/db";
+import { withAppCors } from "../../../src/app-origin";
 
 export const runtime = "nodejs";
 
-export async function GET() {
+async function checkHealth() {
   const headers = { "Cache-Control": "no-store" };
 
   try {
@@ -12,3 +13,9 @@ export async function GET() {
     return Response.json({ status: "unavailable", database: "unavailable" }, { status: 503, headers });
   }
 }
+
+function route(request: Request) {
+  return withAppCors(request, "public", checkHealth);
+}
+
+export { route as GET, route as OPTIONS };

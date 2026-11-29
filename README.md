@@ -10,7 +10,16 @@ New product photos are validated and resized to WebP. Photos and MP4 or WebM pro
 
 Run `npm run build` for production, then serve it with Next.js. Configure the storefront and admin to proxy their respective API paths to this service. Protect the admin endpoint with access controls and login rate limiting for public hosting. Set `ADMIN_SECURE_COOKIE=true` when the admin uses HTTPS through a TLS-terminating proxy.
 
-Set `FRONTEND_URL` and `ADMIN_URL` in the backend’s private environment to the exact origins of the deployed storefront and admin. When configured, browser checkout submissions and admin changes are checked against the corresponding origin. Keep MongoDB, Cloudinary, and admin password credentials in the backend environment. Set the public backend HTTPS origin as `BACKEND_URL` in the Production environment of each Vercel project, then redeploy each project so its same-origin proxy uses the new URL.
+Set the exact storefront and admin origins in the backend’s private environment. Use the browser URL’s scheme, hostname, and optional port.
+
+```dotenv
+FRONTEND_URL=https://shop.example.com
+ADMIN_URL=https://admin.example.com
+```
+
+The backend uses `FRONTEND_URL` for checkout and delivery address lookup, and `ADMIN_URL` for `/api/admin/*`. Both origins can read shared endpoints such as categories, product photos, and health. Matching browser origins receive CORS headers and can preflight `Content-Type` requests. Leaving the origin settings blank supports local development through the apps' same-origin proxies. Set `BACKEND_URL=https://api.jharavi.in` in the Production environment of each Vercel project so its same-origin proxy connects to the backend. Keep admin sign-in through that proxy so the browser can use the admin session cookie. Keep MongoDB, Cloudinary, and admin password credentials in the backend environment.
+
+If **Use my location** or checkout reports that the request must come from the configured Brasshouse app, compare `FRONTEND_URL` with the storefront’s scheme, hostname, and port in the browser. If the backend intentionally serves more than one storefront URL, list each origin in `FRONTEND_URL` separated by commas. For a local backend serving the storefront at `http://127.0.0.1:3000`, use that exact origin. Restart the backend after changing its environment.
 
 Set `GEOAPIFY_API_KEY` in the backend environment to enable checkout address suggestions. The backend receives coordinates from shoppers who share their device location and looks up available street, city, state, and PIN information. Customers review and complete the delivery address before they order.
 

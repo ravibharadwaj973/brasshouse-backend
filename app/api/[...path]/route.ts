@@ -4,7 +4,7 @@ import { inventoryActions, orderStatuses, photoIdPattern, productImage, type Cus
 import { categories, createAdminSession, createCategory, deleteAdminSession, hasAdminSession, orders, placeOrder, productPhoto, products, reorderProducts, saveProduct, setOrderStatus, StoreError, updateProductAvailability } from "../../../src/db";
 import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "../../../src/product-photo";
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
-import { requireAppOrigin } from "../../../src/app-origin";
+import { withAppCors } from "../../../src/app-origin";
 import { reverseGeocode } from "../../../src/reverse-geocode";
 
 export const runtime = "nodejs";
@@ -152,9 +152,9 @@ async function requireAdmin(request: NextRequest) {
 function reply(value: unknown, status = 200) {
   return NextResponse.json(value, { status, headers: { "Cache-Control": "no-store" } });
 }
-async function handle(request: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
+async function handle(request: NextRequest, path: string[]) {
   try {
-    const [area, section, id, ...rest] = (await params).path;
+    const [area, section, id, ...rest] = path;
     const method = request.method;
     if (rest.length) throw new StoreError("Not found.", 404);
     if (area === "categories" && !section && method === "GET") return reply(await categories());
@@ -167,16 +167,13 @@ async function handle(request: NextRequest, { params }: { params: Promise<{ path
       } });
     }
     if (area === "delivery-address" && !section && method === "POST") {
-      requireAppOrigin(request, "FRONTEND_URL");
       return reply(await reverseGeocode(deliveryLocation(await body(request, 1024))));
     }
     if (area === "orders" && !section && method === "POST") {
-      requireAppOrigin(request, "FRONTEND_URL");
       return reply(await checkout(await body(request)), 201);
     }
     if (area !== "admin") throw new StoreError("Not found.", 404);
 
-    if (method !== "GET") requireAppOrigin(request, "ADMIN_URL");
     const secure = request.nextUrl.protocol === "https:" || process.env.ADMIN_SECURE_COOKIE === "true";
     const cookie = { httpOnly: true, sameSite: "strict" as const, secure, path: "/api/admin" };
     if (section === "session" && !id && method === "POST") {
@@ -250,4 +247,11 @@ async function handle(request: NextRequest, { params }: { params: Promise<{ path
     return reply({ error: "Something went wrong. Please try again." }, 500);
   }
 }
-export { handle as GET, handle as POST, handle as PUT, handle as PATCH, handle as DELETE };
+async function route(request: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
+  const { path } = await params;
+  const area = path[0];
+  const scope = area === "admin" ? "admin" : area === "orders" || area === "delivery-address" ? "storefront" : "public";
+  return withAppCors(request, scope, () => handle(request, path));
+}
+
+export { route as GET, route as POST, route as PUT, route as PATCH, route as DELETE, route as OPTIONS };
