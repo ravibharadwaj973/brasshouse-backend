@@ -6,7 +6,9 @@ export type ProductInput = {
   category: string;
   subcategory?: string;
   description: string;
+  size?: string;
   price: number;
+  originalPrice?: number | null;
   stock: number;
   image: string;
   media?: ProductMedia[];

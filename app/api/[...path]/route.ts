@@ -89,10 +89,19 @@ async function productInput(data: Record<string, unknown>, files: FormDataEntryV
   const subcategory = data.subcategory === undefined || data.subcategory === "" ? undefined : field(data.subcategory, "subcategory", 60);
   if (subcategory && !category.subcategories.includes(subcategory)) throw new StoreError("Choose a subcategory from the selected category.");
   if (typeof data.active !== "boolean") throw new StoreError("Choose a visibility setting.");
+  const price = integer(data.price, "current price in whole rupees", 1, 10_000_000);
+  const originalPrice = data.originalPrice == null
+    ? data.originalPrice
+    : integer(data.originalPrice, "original price in whole rupees", 1, 10_000_000);
+  if (typeof originalPrice === "number" && originalPrice <= price) {
+    throw new StoreError("Original price must be higher than the current price.");
+  }
   const input = {
     name: field(data.name, "product name", 90), category: category.name, ...(subcategory ? { subcategory } : {}),
     description: field(data.description, "description", 1200),
-    price: integer(data.price, "price in whole rupees", 1, 10_000_000),
+    ...(data.size === undefined ? {} : { size: field(data.size, "size", 120, 0) }),
+    price,
+    ...(originalPrice === undefined ? {} : { originalPrice }),
     stock: integer(data.stock, "stock quantity", 0, 1_000_000),
     active: data.active,
     ...(data.displayPosition === undefined ? {} : {
