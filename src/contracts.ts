@@ -1,5 +1,13 @@
 export type CatalogCategory = { name: string; subcategories: string[] };
 export type ProductMedia = { kind: "image" | "video"; url: string };
+export type ProductVariant = {
+  id: string;
+  size?: string;
+  design?: string;
+  price: number;
+  originalPrice?: number | null;
+  stock: number;
+};
 
 export type ProductInput = {
   name: string;
@@ -13,10 +21,27 @@ export type ProductInput = {
   stock: number;
   image: string;
   media?: ProductMedia[];
+  variants?: ProductVariant[];
   displayPosition?: number | null;
   active: boolean;
 };
 export type Product = ProductInput & { id: string };
+export type CheckoutLine = { productId: string; variantId?: string; quantity: number };
+export const variantLimit = 50;
+export const uuidPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+
+export function variantLabel(variant: ProductVariant) {
+  return [variant.size && "Size: " + variant.size, variant.design && "Design: " + variant.design].filter(Boolean).join(" · ");
+}
+
+export function variantPricing(variants: ProductVariant[]) {
+  const stocked = variants.filter(({ stock }) => stock > 0);
+  return {
+    price: Math.min(...(stocked.length ? stocked : variants).map(({ price }) => price)),
+    stock: variants.reduce((total, variant) => total + variant.stock, 0),
+    originalPrice: null,
+  };
+}
 
 export const inventoryActions = ["hide", "show", "sellOut", "clearSoldOut", "trash", "restore"] as const;
 export type InventoryAction = typeof inventoryActions[number];
@@ -50,7 +75,7 @@ export type Order = {
   payment: "Cash on delivery";
   total: number;
   customer: Customer;
-  items: { productId: string; name: string; price: number; quantity: number }[];
+  items: { productId: string; variantId?: string; variantLabel?: string; name: string; price: number; quantity: number }[];
 };
 
 export const photoLimit = 8 * 1024 * 1024;

@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { MongoClient, MongoServerError, type Binary, type Db, type UpdateFilter } from "mongodb";
-import { transitions, uploadedPhotoId, type CatalogCategory, type Customer, type InventoryAction, type Order, type OrderStatus, type ProductInput } from "./contracts";
+import { transitions, uploadedPhotoId, variantLabel, variantPricing, type CatalogCategory, type CheckoutLine, type Customer, type InventoryAction, type Order, type OrderStatus, type ProductInput } from "./contracts";
 
 export class StoreError extends Error {
   constructor(message: string, readonly status = 400) { super(message); }
@@ -114,6 +114,7 @@ export async function products(includeHidden = false) {
     const performance = byProduct.get(_id);
     return {
       ...product,
+      ...(product.variants?.length ? variantPricing(product.variants) : {}),
       id: _id,
       addedAt: addedAt?.toISOString(),
       salesPoints: performance?.points ?? 0,
@@ -207,7 +208,7 @@ export async function createCategory(name: string, parent?: string) {
   throw new StoreError("This subcategory already exists under the chosen category.", 409);
 }
 
-export async function saveProduct(input: ProductInput, id: string = randomUUID(), expectedStock?: number) {
+export async function saveProduct(input: ProductInput, id: string = randomUUID(), expectedStock?: number, expectedVariants?: ReadonlyMap<string, number>) {
   const { client, database } = await store();
   const catalog = database.collection<ProductDocument>("products");
   const photos = database.collection<PhotoDocument>("product_photos");
@@ -221,19 +222,54 @@ export async function saveProduct(input: ProductInput, id: string = randomUUID()
       }
     }
     if (expectedStock !== undefined) {
-      const existing = await catalog.findOne({ _id: id }, { session, projection: { stock: 1, archivedAt: 1 } });
+      const existing = await catalog.findOne({ _id: id }, { session, projection: { stock: 1, variants: 1, archivedAt: 1 } });
       if (!existing) throw new StoreError("Product not found.", 404);
       if (existing.archivedAt) throw new StoreError("Restore this product from Trash before editing it.", 409);
-      const currentStock = existing.stock;
-      const stock = input.stock === expectedStock ? currentStock : input.stock;
-      if (stock !== currentStock && currentStock !== expectedStock) {
-        throw new StoreError("Stock changed while you were editing. Refresh and reopen the product to update stock.", 409);
+      const current = existing.variants ?? [];
+      const conflict = "Stock or variants changed while you were editing. Reopen the product before updating inventory.";
+      let listing = input;
+      if (input.variants !== undefined) {
+        if (!expectedVariants || expectedVariants.size !== current.length ||
+            current.some(({ id: variantId }) => !expectedVariants.has(variantId))) {
+          throw new StoreError(conflict, 409);
+        }
+        const next = input.variants;
+        const switching = Boolean(next.length) !== Boolean(current.length);
+        const removed = current.filter((variant) => !next.some(({ id: variantId }) => variantId === variant.id));
+        if (switching && existing.stock !== expectedStock) throw new StoreError(conflict, 409);
+        if (removed.some((variant) => variant.stock !== expectedVariants.get(variant.id))) throw new StoreError(conflict, 409);
+        if (removed.length || (switching && !current.length)) {
+          const activeOrder = await database.collection<OrderDocument>("orders").findOne({
+            status: { $in: ["Placed", "Confirmed"] },
+            items: { $elemMatch: { productId: id, variantId: current.length ? { $in: removed.map((variant) => variant.id) } : { $exists: false } } },
+          }, { session, projection: { _id: 1 } });
+          if (activeOrder) throw new StoreError("Complete or cancel open orders for these options before changing the inventory setup.", 409);
+        }
+        if (next.length) {
+          const variants = next.map((variant) => {
+            const saved = current.find(({ id: variantId }) => variantId === variant.id);
+            if (!saved) return variant;
+            const previous = expectedVariants.get(variant.id);
+            if (variant.stock === previous) return { ...variant, stock: saved.stock };
+            if (saved.stock !== previous) throw new StoreError(conflict, 409);
+            return variant;
+          });
+          listing = { ...input, variants, ...variantPricing(variants) };
+        }
+      } else if (current.length) {
+        // An older admin client can edit product details without replacing variant inventory.
+        listing = { ...input, ...variantPricing(current) };
+      }
+      if (!listing.variants?.length && !current.length) {
+        const stock = input.stock === expectedStock ? existing.stock : input.stock;
+        if (stock !== existing.stock && existing.stock !== expectedStock) throw new StoreError(conflict, 409);
+        listing = { ...listing, stock };
       }
       await catalog.updateOne({ _id: id }, {
-        $set: { ...input, stock },
+        $set: listing,
         ...(input.subcategory ? {} : { $unset: { subcategory: "" as const } }),
       }, { session });
-      return { ...input, id, stock };
+      return { ...listing, ...(listing.variants === undefined && current.length ? { variants: current } : {}), id };
     }
     await catalog.insertOne({ ...input, _id: id, addedAt: new Date() }, { session });
     return { ...input, id };
@@ -244,7 +280,7 @@ function publicOrder({ _id, ...order }: OrderDocument): Order {
   return order;
 }
 
-export async function placeOrder(requestKey: string, customer: Customer, requested: Map<string, number>, expectedTotal: number): Promise<Order> {
+export async function placeOrder(requestKey: string, customer: Customer, requested: CheckoutLine[], expectedTotal: number): Promise<Order> {
   const { client, database } = await store();
   const catalog = database.collection<ProductDocument>("products");
   const orderList = database.collection<OrderDocument>("orders");
@@ -255,14 +291,22 @@ export async function placeOrder(requestKey: string, customer: Customer, request
       if (existing) return publicOrder(existing);
 
       const items: Order["items"] = [];
-      for (const [productId, quantity] of requested) {
+      for (const { productId, variantId, quantity } of requested) {
         const product = await catalog.findOne({ _id: productId }, { session });
         if (!product) throw new StoreError("An item in your bag is no longer available.", 409);
-        if (!product.active || product.soldOut || product.archivedAt || product.stock < quantity) {
+        const variant = product.variants?.find(({ id }) => id === variantId);
+        const selection = product.variants?.length || variantId ? variant : product;
+        if (!selection || !product.active || product.soldOut || product.archivedAt || selection.stock < quantity) {
           throw new StoreError("Stock has changed for " + product.name + ". Update your bag and try again.", 409);
         }
-        await catalog.updateOne({ _id: productId }, { $inc: { stock: -quantity } }, { session });
-        items.push({ productId, name: product.name, price: product.price, quantity });
+        if (variant) {
+          await catalog.updateOne({ _id: productId, "variants.id": variant.id },
+            { $inc: { stock: -quantity, "variants.$.stock": -quantity } }, { session });
+        } else {
+          await catalog.updateOne({ _id: productId }, { $inc: { stock: -quantity } }, { session });
+        }
+        items.push({ productId, ...(variant ? { variantId: variant.id, variantLabel: variantLabel(variant) } : {}),
+          name: product.name, price: selection.price, quantity });
       }
       const total = items.reduce((sum, item) => sum + item.price * item.quantity, 0);
       if (total !== expectedTotal) {
@@ -306,7 +350,13 @@ export async function setOrderStatus(id: string, status: OrderStatus): Promise<O
     if (!transitions[order.status].includes(status)) throw new StoreError("This order status change is unavailable.", 409);
     if (status === "Cancelled") {
       for (const item of order.items) {
-        await catalog.updateOne({ _id: item.productId }, { $inc: { stock: item.quantity } }, { session });
+        if (item.variantId) {
+          const restored = await catalog.updateOne({ _id: item.productId, "variants.id": item.variantId },
+            { $inc: { stock: item.quantity, "variants.$.stock": item.quantity } }, { session });
+          if (!restored.matchedCount) throw new StoreError("The order variant is unavailable for stock restoration.", 409);
+        } else {
+          await catalog.updateOne({ _id: item.productId }, { $inc: { stock: item.quantity } }, { session });
+        }
       }
     }
     await orderList.updateOne({ _id: order._id }, { $set: { status } }, { session });

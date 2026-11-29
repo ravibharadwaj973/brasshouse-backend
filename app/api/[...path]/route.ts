@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { inventoryActions, orderStatuses, photoIdPattern, productImage, type Customer, type DeliveryLocation, type InventoryAction, type OrderStatus, type ProductInput, type ProductMedia } from "../../../src/contracts";
+import { inventoryActions, orderStatuses, photoIdPattern, productImage, uuidPattern, variantLimit, variantPricing, type CheckoutLine, type Customer, type DeliveryLocation, type InventoryAction, type OrderStatus, type ProductInput, type ProductMedia } from "../../../src/contracts";
 import { categories, createAdminSession, createCategory, deleteAdminSession, hasAdminSession, orders, placeOrder, productPhoto, products, reorderProducts, saveProduct, setOrderStatus, StoreError, updateProductAvailability } from "../../../src/db";
 import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "../../../src/product-photo";
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
@@ -26,6 +26,41 @@ function integer(value: unknown, label: string, min: number, max: number) {
     throw new StoreError("Enter a valid " + label + ".");
   }
   return value;
+}
+function variantId(value: unknown) {
+  if (typeof value !== "string" || !uuidPattern.test(value)) throw new StoreError("Invalid product variant.");
+  return value.toLowerCase();
+}
+function variantsInput(value: unknown) {
+  if (!Array.isArray(value) || value.length > variantLimit) throw new StoreError("Add up to 50 variants per product.");
+  const ids = new Set<string>();
+  const labels = new Set<string>();
+  return value.map((entry) => {
+    const row = object(entry);
+    const id = variantId(row.id);
+    const size = row.size === undefined ? "" : field(row.size, "variant size", 80, 0);
+    const design = row.design === undefined ? "" : field(row.design, "variant design", 80, 0);
+    if (!size && !design) throw new StoreError("Give every variant a size or design.");
+    const label = JSON.stringify([size, design].map((part) => part.normalize("NFKC").replace(/\s+/g, " ").toLowerCase()));
+    if (ids.has(id) || labels.has(label)) throw new StoreError("Use a unique size and design combination for each variant.");
+    ids.add(id);
+    labels.add(label);
+    const price = integer(row.price, "variant price in whole rupees", 1, 10_000_000);
+    const originalPrice = row.originalPrice == null ? null : integer(row.originalPrice, "variant original price", 1, 10_000_000);
+    if (originalPrice !== null && originalPrice <= price) throw new StoreError("Variant original price must be higher than its current price.");
+    return { id, ...(size ? { size } : {}), ...(design ? { design } : {}), price, originalPrice,
+      stock: integer(row.stock, "variant stock quantity", 0, 1_000_000) };
+  });
+}
+function variantSnapshot(value: unknown) {
+  if (!Array.isArray(value) || value.length > variantLimit) throw new StoreError("Reopen the product before changing variants.", 409);
+  const entries = value.map((entry) => {
+    const row = object(entry);
+    return [variantId(row.id), integer(row.stock, "previous variant stock", 0, Number.MAX_SAFE_INTEGER)] as const;
+  });
+  const snapshot = new Map(entries);
+  if (snapshot.size !== entries.length) throw new StoreError("Invalid variant inventory snapshot.");
+  return snapshot;
 }
 async function body(request: NextRequest, limit = 32_000) {
   if (request.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") {
@@ -91,8 +126,10 @@ async function productInput(data: Record<string, unknown>, files: FormDataEntryV
   if (typeof data.active !== "boolean") throw new StoreError("Choose a visibility setting.");
   const { bestseller } = data;
   if (bestseller !== undefined && typeof bestseller !== "boolean") throw new StoreError("Choose a valid bestseller setting.");
-  const price = integer(data.price, "current price in whole rupees", 1, 10_000_000);
-  const originalPrice = data.originalPrice == null
+  const variants = data.variants === undefined ? undefined : variantsInput(data.variants);
+  const pricing = variants?.length ? variantPricing(variants) : undefined;
+  const price = pricing?.price ?? integer(data.price, "current price in whole rupees", 1, 10_000_000);
+  const originalPrice = pricing ? null : data.originalPrice == null
     ? data.originalPrice
     : integer(data.originalPrice, "original price in whole rupees", 1, 10_000_000);
   if (typeof originalPrice === "number" && originalPrice <= price) {
@@ -105,7 +142,8 @@ async function productInput(data: Record<string, unknown>, files: FormDataEntryV
     price,
     ...(originalPrice === undefined ? {} : { originalPrice }),
     ...(bestseller === undefined ? {} : { bestseller }),
-    stock: integer(data.stock, "stock quantity", 0, 1_000_000),
+    stock: pricing?.stock ?? integer(data.stock, "stock quantity", 0, 1_000_000),
+    ...(variants === undefined ? {} : { variants }),
     active: data.active,
     ...(data.displayPosition === undefined ? {} : {
       displayPosition: data.displayPosition === null ? null : integer(data.displayPosition, "display position", 1, 1_000_000),
@@ -141,20 +179,22 @@ async function checkout(data: Record<string, unknown>) {
   }
   if (!/^[1-9]\d{5}$/.test(customer.pin)) throw new StoreError("Enter a valid six-digit PIN code.");
   if (!Array.isArray(data.items) || !data.items.length || data.items.length > 30) {
-    throw new StoreError("Add between 1 and 30 products to your bag.");
+    throw new StoreError("Add between 1 and 30 items to your bag.");
   }
-  const lines = new Map<string, number>();
+  const lines = new Map<string, CheckoutLine>();
   for (const value of data.items) {
     const item = object(value);
-    const id = field(item.productId, "product ID", 60);
+    const productId = field(item.productId, "product ID", 60);
+    const option = item.variantId === undefined ? undefined : variantId(item.variantId);
     const quantity = integer(item.quantity, "quantity", 1, 99);
-    if (lines.has(id)) throw new StoreError("Send each product once.");
-    lines.set(id, quantity);
+    const key = JSON.stringify([productId, option]);
+    if (lines.has(key)) throw new StoreError("Send each product and variant combination once.");
+    lines.set(key, { productId, variantId: option, quantity });
   }
   const key = field(data.requestKey, "checkout reference", 36, 36);
-  if (!/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(key)) throw new StoreError("Invalid checkout reference.");
+  if (!uuidPattern.test(key)) throw new StoreError("Invalid checkout reference.");
   const expectedTotal = integer(data.expectedTotal, "order total", 1, Number.MAX_SAFE_INTEGER);
-  const { id, total, payment } = await placeOrder(key, customer, lines, expectedTotal);
+  const { id, total, payment } = await placeOrder(key, customer, [...lines.values()], expectedTotal);
   return { id, total, payment };
 }
 async function requireAdmin(request: NextRequest) {
@@ -246,7 +286,8 @@ async function handle(request: NextRequest, path: string[]) {
       try {
         const { data, files } = await productBody(request);
         const expectedStock = id ? integer(data.expectedStock, "previous stock", 0, Number.MAX_SAFE_INTEGER) : undefined;
-        return reply(await saveProduct(await productInput(data, files), id, expectedStock), id ? 200 : 201);
+        const expectedVariants = id && data.variants !== undefined ? variantSnapshot(data.expectedVariants) : undefined;
+        return reply(await saveProduct(await productInput(data, files), id, expectedStock, expectedVariants), id ? 200 : 201);
       } finally {
         if (upload) activeUpload = false;
       }
