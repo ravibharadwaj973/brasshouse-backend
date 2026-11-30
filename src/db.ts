@@ -21,7 +21,7 @@ type SessionDocument = { _id: string; expiresAt: Date };
 type CategoryDocument = { _id: string; name: string; subcategories: { key: string; name: string }[] };
 type Store = { client: MongoClient; database: Db };
 
-const defaultCategories = ["Serveware", "Drinkware", "Puja", "Home & gifting"];
+const defaultCategories = ["Serveware", "Drinkware", "Puja", "Home & gifting", "Barware", "Clock", "Plant", "Tea Materials"];
 const categoryKey = (name: string) => name.normalize("NFKC").replace(/\s+/g, " ").trim().toLowerCase();
 const cache = globalThis as typeof globalThis & { brasshouseMongo?: Promise<Store> };
 
