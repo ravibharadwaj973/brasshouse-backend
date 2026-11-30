@@ -4,6 +4,7 @@ export type ProductVariant = {
   id: string;
   size?: string;
   design?: string;
+  image?: string | null;
   price: number;
   originalPrice?: number | null;
   stock: number;
@@ -14,6 +15,7 @@ export type ProductInput = {
   category: string;
   subcategory?: string;
   description: string;
+  shortDescription?: string;
   size?: string;
   price: number;
   originalPrice?: number | null;
@@ -34,7 +36,7 @@ export function variantLabel(variant: ProductVariant) {
   return [variant.size && "Size: " + variant.size, variant.design && "Design: " + variant.design].filter(Boolean).join(" · ");
 }
 
-export function variantPricing(variants: ProductVariant[]) {
+export function variantPricing(variants: readonly Pick<ProductVariant, "price" | "stock">[]) {
   const stocked = variants.filter(({ stock }) => stock > 0);
   return {
     price: Math.min(...(stocked.length ? stocked : variants).map(({ price }) => price)),

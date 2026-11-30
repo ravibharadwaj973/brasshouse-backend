@@ -212,7 +212,8 @@ export async function saveProduct(input: ProductInput, id: string = randomUUID()
   const { client, database } = await store();
   const catalog = database.collection<ProductDocument>("products");
   const photos = database.collection<PhotoDocument>("product_photos");
-  const imageUrls = [input.image, ...(input.media ?? []).filter(({ kind }) => kind === "image").map(({ url }) => url)];
+  const imageUrls = [input.image, ...(input.media ?? []).filter(({ kind }) => kind === "image").map(({ url }) => url),
+    ...(input.variants ?? []).flatMap(({ image }) => image ? [image] : [])];
 
   return client.withSession((session) => session.withTransaction(async () => {
     for (const url of new Set(imageUrls)) {
@@ -249,10 +250,10 @@ export async function saveProduct(input: ProductInput, id: string = randomUUID()
           const variants = next.map((variant) => {
             const saved = current.find(({ id: variantId }) => variantId === variant.id);
             if (!saved) return variant;
+            const photo = variant.image === undefined && saved.image !== undefined ? { image: saved.image } : {};
             const previous = expectedVariants.get(variant.id);
-            if (variant.stock === previous) return { ...variant, stock: saved.stock };
-            if (saved.stock !== previous) throw new StoreError(conflict, 409);
-            return variant;
+            if (variant.stock !== previous && saved.stock !== previous) throw new StoreError(conflict, 409);
+            return { ...variant, ...photo, stock: variant.stock === previous ? saved.stock : variant.stock };
           });
           listing = { ...input, variants, ...variantPricing(variants) };
         }

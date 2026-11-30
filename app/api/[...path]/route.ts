@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { inventoryActions, orderStatuses, photoIdPattern, productImage, uuidPattern, variantLimit, variantPricing, type CheckoutLine, type Customer, type DeliveryLocation, type InventoryAction, type OrderStatus, type ProductInput, type ProductMedia } from "../../../src/contracts";
+import { inventoryActions, orderStatuses, photoIdPattern, productImage, uuidPattern, variantLimit, variantPricing, type CheckoutLine, type Customer, type DeliveryLocation, type InventoryAction, type OrderStatus, type ProductInput, type ProductMedia, type ProductVariant } from "../../../src/contracts";
 import { categories, createAdminSession, createCategory, deleteAdminSession, hasAdminSession, orders, placeOrder, productPhoto, products, reorderProducts, saveProduct, setOrderStatus, StoreError, updateProductAvailability } from "../../../src/db";
 import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "../../../src/product-photo";
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
@@ -48,7 +48,7 @@ function variantsInput(value: unknown) {
     const price = integer(row.price, "variant price in whole rupees", 1, 10_000_000);
     const originalPrice = row.originalPrice == null ? null : integer(row.originalPrice, "variant original price", 1, 10_000_000);
     if (originalPrice !== null && originalPrice <= price) throw new StoreError("Variant original price must be higher than its current price.");
-    return { id, ...(size ? { size } : {}), ...(design ? { design } : {}), price, originalPrice,
+    return { id, ...(size ? { size } : {}), ...(design ? { design } : {}), price, originalPrice, image: row.image,
       stock: integer(row.stock, "variant stock quantity", 0, 1_000_000) };
   });
 }
@@ -84,23 +84,19 @@ async function productBody(request: NextRequest) {
   }
   return { data: await body(request) };
 }
-async function productGallery(value: unknown, files: FormDataEntryValue[]): Promise<ProductMedia[]> {
+type PreparedMedia = ProductMedia | { kind: ProductMedia["kind"]; bytes: Buffer };
+type PrepareUpload = (index: unknown, kind: ProductMedia["kind"]) => Promise<Buffer>;
+
+async function productGallery(value: unknown, prepareUpload: PrepareUpload): Promise<PreparedMedia[]> {
   if (!Array.isArray(value) || !value.length || value.length > galleryLimit) {
     throw new StoreError("Add a photo and up to eight media items per product.");
   }
-  if (files.reduce((size, file) => size + (typeof file === "string" ? 0 : file.size), 0) > mediaLimit) {
-    throw new StoreError("Upload up to 40 MB at a time.", 413);
-  }
-  const used = new Set<number>();
-  const gallery: (ProductMedia | { kind: ProductMedia["kind"]; bytes: Buffer })[] = [];
+  const gallery: PreparedMedia[] = [];
   for (const item of value) {
     const { kind, upload, url } = object(item);
     if (kind !== "image" && kind !== "video") throw new StoreError("Choose a photo or video.");
     if (upload !== undefined) {
-      const index = integer(upload, "media file reference", 0, files.length - 1);
-      if (used.has(index)) throw new StoreError("Each media file must have its own gallery entry.");
-      used.add(index);
-      gallery.push({ kind, bytes: await prepareMediaFile(files[index], kind) });
+      gallery.push({ kind, bytes: await prepareUpload(upload, kind) });
     } else {
       const source = field(url, "media URL", 1000);
       const allowed = productImage(source);
@@ -108,14 +104,18 @@ async function productGallery(value: unknown, files: FormDataEntryValue[]): Prom
       gallery.push({ kind, url: allowed });
     }
   }
-  if (used.size !== files.length) throw new StoreError("Some media files are missing gallery entries.");
   if (!gallery.some(({ kind }) => kind === "image")) throw new StoreError("Add at least one photo for the product cover.");
-  const resolved: ProductMedia[] = [];
-  for (const item of gallery) {
-    const url = "bytes" in item ? await uploadProductMedia(item.bytes, item.kind) : item.url;
-    resolved.push({ kind: item.kind, url });
+  return gallery;
+}
+
+async function prepareVariantImage(value: unknown, prepareUpload: PrepareUpload) {
+  if (value == null) return value;
+  if (typeof value === "string") {
+    const url = productImage(field(value, "variant photo URL", 1000));
+    if (!url) throw new StoreError("Choose a valid variant photo.");
+    return url;
   }
-  return resolved;
+  return prepareUpload(object(value).upload, "image");
 }
 async function productInput(data: Record<string, unknown>, files: FormDataEntryValue[] = []): Promise<ProductInput> {
   const categoryName = field(data.category, "category", 60);
@@ -138,21 +138,50 @@ async function productInput(data: Record<string, unknown>, files: FormDataEntryV
   const input = {
     name: field(data.name, "product name", 90), category: category.name, ...(subcategory ? { subcategory } : {}),
     description: field(data.description, "description", 1200),
+    ...(data.shortDescription === undefined ? {} : {
+      shortDescription: field(data.shortDescription, "short storefront description", 160, 0).replace(/\s+/g, " "),
+    }),
     ...(data.size === undefined ? {} : { size: field(data.size, "size", 120, 0) }),
     price,
     ...(originalPrice === undefined ? {} : { originalPrice }),
     ...(bestseller === undefined ? {} : { bestseller }),
     stock: pricing?.stock ?? integer(data.stock, "stock quantity", 0, 1_000_000),
-    ...(variants === undefined ? {} : { variants }),
     active: data.active,
     ...(data.displayPosition === undefined ? {} : {
       displayPosition: data.displayPosition === null ? null : integer(data.displayPosition, "display position", 1, 1_000_000),
     }),
   };
-  const media = data.media === undefined && !files.length ? undefined : await productGallery(data.media, files);
-  const image = media?.find(({ kind }) => kind === "image")?.url ?? field(data.image, "product image", 1000);
-  if (!productImage(image)) throw new StoreError("Use an HTTPS image URL or a local /images/ path.");
-  return { ...input, image, ...(media ? { media } : {}) };
+  if (files.reduce((size, file) => size + (typeof file === "string" ? 0 : file.size), 0) > mediaLimit) {
+    throw new StoreError("Upload up to 40 MB at a time.", 413);
+  }
+  const used = new Set<number>();
+  const prepareUpload: PrepareUpload = (value, kind) => {
+    const index = integer(value, "media file reference", 0, files.length - 1);
+    if (used.has(index)) throw new StoreError("Each media file must be assigned to one gallery entry or variant.");
+    used.add(index);
+    return prepareMediaFile(files[index], kind);
+  };
+  const gallery = data.media === undefined ? undefined : await productGallery(data.media, prepareUpload);
+  const fallback = gallery ? "" : productImage(field(data.image, "product image", 1000));
+  if (!gallery && !fallback) throw new StoreError("Use an HTTPS image URL or a local /images/ path.");
+  const preparedVariants: (Omit<ProductVariant, "image"> & { image?: string | Buffer | null })[] = [];
+  for (const { image, ...variant } of variants ?? []) {
+    preparedVariants.push({ ...variant, image: await prepareVariantImage(image, prepareUpload) });
+  }
+  if (used.size !== files.length) throw new StoreError("Some media files are missing gallery or variant entries.");
+
+  const media: ProductMedia[] = [];
+  for (const item of gallery ?? []) {
+    const url = "bytes" in item ? await uploadProductMedia(item.bytes, item.kind) : item.url;
+    media.push({ kind: item.kind, url });
+  }
+  const savedVariants: ProductVariant[] = [];
+  for (const { image: photo, ...variant } of preparedVariants) {
+    const image = Buffer.isBuffer(photo) ? await uploadProductMedia(photo, "image") : photo;
+    savedVariants.push({ ...variant, ...(image === undefined ? {} : { image }) });
+  }
+  const image = media.find(({ kind }) => kind === "image")?.url ?? fallback;
+  return { ...input, image, ...(gallery ? { media } : {}), ...(variants ? { variants: savedVariants } : {}) };
 }
 function deliveryLocation(value: unknown): DeliveryLocation {
   const { latitude, longitude, accuracy } = object(value);

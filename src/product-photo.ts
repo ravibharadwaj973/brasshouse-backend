@@ -1,5 +1,5 @@
 import sharp from "sharp";
-import { photoLimit, type ProductMedia } from "./contracts";
+import { photoLimit, variantLimit, type ProductMedia } from "./contracts";
 import { StoreError } from "./db";
 import { readRequestBytes } from "./request-security";
 
@@ -29,7 +29,7 @@ export async function readProductMedia(request: Request) {
   if (typeof data !== "string" || Buffer.byteLength(data) > 32_000 || fields.getAll("product").length !== 1 ||
       fields.getAll("photo").length > 1 || [...fields.keys()].some((key) => !["product", "photo", "mediaFiles"].includes(key)) ||
       (legacy !== null && (typeof legacy === "string" || files.length > 0)) ||
-      files.length > galleryLimit || files.some((file) => typeof file === "string")) {
+      files.length > galleryLimit + variantLimit || files.some((file) => typeof file === "string")) {
     throw new StoreError("Review the product media and try again.");
   }
   return { data, files: legacy ? [legacy] : files, legacy: Boolean(legacy) };
