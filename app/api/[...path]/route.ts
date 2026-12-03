@@ -7,6 +7,7 @@ import { withAppCors } from "../../../src/app-origin";
 import { reverseGeocode } from "../../../src/reverse-geocode";
 import { newSessionToken, sessionCookie, sessionDuration, sessionTokenId, sessionTokenPattern, verifyAdminPassword } from "../../../src/admin-auth";
 import { rateLimit, readRequestBytes } from "../../../src/request-security";
+import { analyticsKinds, analyticsReport, recordAnalytics } from "../../../src/analytics";
 
 export const runtime = "nodejs";
 let activeUpload = false;
@@ -233,6 +234,24 @@ async function requireAdmin(request: NextRequest) {
   }
   return value;
 }
+async function collectAnalytics(request: NextRequest) {
+  const data = await body(request, 1024);
+  const { kind, productId, seconds } = data;
+  const [eventId, visitor, session] = [data.eventId, data.visitor, data.session].map((id) => {
+    if (typeof id !== "string" || !uuidPattern.test(id)) throw new StoreError("Invalid analytics event.");
+    return id.toLowerCase();
+  });
+  const eventKind = analyticsKinds.find((entry) => entry === kind);
+  if (!eventKind) throw new StoreError("Invalid analytics event.");
+  const product = eventKind === "product" || eventKind === "cart" ? field(productId, "product ID", 60) : undefined;
+  if (product && !/^[a-z0-9_-]+$/i.test(product)) throw new StoreError("Invalid product ID.");
+  const duration = eventKind === "time" ? integer(seconds, "active seconds", 1, 30) : undefined;
+  await recordAnalytics({
+    _id: eventId, visitor, session,
+    kind: eventKind, ...(product ? { productId: product } : {}), ...(duration ? { seconds: duration } : {}), at: new Date(),
+  });
+  return new Response(null, { status: 204, headers: { "Cache-Control": "no-store" } });
+}
 function reply(value: unknown, status = 200, headers?: Record<string, string>) {
   return NextResponse.json(value, { status, headers: { "Cache-Control": "no-store", ...headers } });
 }
@@ -256,6 +275,7 @@ async function handle(request: NextRequest, path: string[]) {
     if (area === "orders" && !section && method === "POST") {
       return reply(await checkout(await body(request)), 201);
     }
+    if (area === "analytics" && !section && method === "POST") return await collectAnalytics(request);
     if (area !== "admin") throw new StoreError("Not found.", 404);
 
     if (method !== "GET" && request.headers.get("x-brasshouse-csrf") !== "1") {
@@ -278,6 +298,11 @@ async function handle(request: NextRequest, path: string[]) {
       return response;
     }
     const session = await requireAdmin(request);
+    if (section === "analytics" && !id && method === "GET") {
+      const days = request.nextUrl.searchParams.get("days") ?? "30";
+      if (!["7", "30", "90"].includes(days)) throw new StoreError("Choose 7, 30, or 90 days.");
+      return reply(await analyticsReport(Number(days)));
+    }
     if (section === "categories" && !id && method === "POST") {
       const data = await body(request);
       const name = field(data.name, "category name", 60).replace(/\s+/g, " ");
@@ -343,10 +368,10 @@ async function handle(request: NextRequest, path: string[]) {
 async function route(request: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
   const { path } = await params;
   const area = path[0];
-  const scope = area === "admin" ? "admin" : area === "orders" || area === "delivery-address" ? "storefront" : "public";
+  const scope = area === "admin" ? "admin" : ["orders", "delivery-address", "analytics"].includes(area) ? "storefront" : "public";
   const action = area === "admin"
     ? path[1] === "session" && request.method === "POST" ? "login" : isUpload(request) ? "upload" : "admin"
-    : area === "orders" ? "order" : area === "delivery-address" ? "address" : "read";
+    : area === "orders" ? "order" : area === "delivery-address" ? "address" : area === "analytics" ? "analytics" : "read";
   return withAppCors(request, scope, async () => rateLimit(request, action) ?? handle(request, path));
 }
 

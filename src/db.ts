@@ -39,6 +39,8 @@ async function connect(): Promise<Store> {
     await Promise.all([
       database.collection<OrderDocument>("orders").createIndex({ id: 1 }, { unique: true }),
       database.collection<OrderDocument>("orders").createIndex({ status: 1 }),
+      database.collection<OrderDocument>("orders").createIndex({ createdAt: 1 }),
+      database.collection("store_analytics").createIndex({ at: 1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 }),
       database.collection<SessionDocument>("sessions").createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 }),
     ]);
 
@@ -71,6 +73,10 @@ function store() {
 export async function pingDatabase() {
   const { database } = await store();
   await database.command({ ping: 1 }, { timeoutMS: 3000 });
+}
+
+export async function getDatabase() {
+  return (await store()).database;
 }
 
 export async function createAdminSession(token: string, expiresAt: Date) {

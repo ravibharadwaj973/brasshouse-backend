@@ -30,6 +30,7 @@ export async function readRequestBytes(request: Request, limit: number, message 
 
 const minute = 60_000;
 const limits = {
+  analytics: { perIp: 300, total: 2400, window: minute },
   read: { perIp: 240, total: 3000, window: minute },
   health: { perIp: 60, total: 300, window: minute },
   login: { perIp: 10, total: 60, window: 15 * minute },
