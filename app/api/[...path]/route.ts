@@ -5,7 +5,7 @@ import { galleryLimit, mediaLimit, prepareMediaFile, readProductMedia } from "..
 import { uploadProductMedia } from "../../../src/cloudinary-photo";
 import { withAppCors } from "../../../src/app-origin";
 import { reverseGeocode } from "../../../src/reverse-geocode";
-import { newSessionToken, sessionCookie, sessionDuration, sessionTokenId, sessionTokenPattern, verifyAdminPassword } from "../../../src/admin-auth";
+import { changeAdminPassword, isAdminPassword, newSessionToken, readAdminCredential, sessionCookie, sessionDuration, sessionTokenId, sessionTokenPattern, verifyAdminPassword } from "../../../src/admin-auth";
 import { rateLimit, readRequestBytes } from "../../../src/request-security";
 import { analyticsKinds, analyticsReport, recordAnalytics } from "../../../src/analytics";
 
@@ -229,10 +229,11 @@ async function checkout(data: Record<string, unknown>) {
 }
 async function requireAdmin(request: NextRequest) {
   const value = request.cookies.get(sessionCookie)?.value;
-  if (!value || !sessionTokenPattern.test(value) || !await hasAdminSession(sessionTokenId(value))) {
-    throw new StoreError("Sign in to continue.", 401);
-  }
-  return value;
+  if (!value || !sessionTokenPattern.test(value)) throw new StoreError("Sign in to continue.", 401);
+  const credential = await readAdminCredential();
+  const sessionId = sessionTokenId(value, credential);
+  if (!await hasAdminSession(sessionId)) throw new StoreError("Sign in to continue.", 401);
+  return { sessionId, credential };
 }
 async function collectAnalytics(request: NextRequest) {
   const data = await body(request, 1024);
@@ -285,19 +286,30 @@ async function handle(request: NextRequest, path: string[]) {
     const cookie = { httpOnly: true, sameSite: "strict" as const, secure, path: "/api/admin" };
     if (section === "session" && !id && method === "POST") {
       const input = (await body(request, 4096)).password;
-      if (typeof input !== "string" || !input.length || input.length > 300 || /[\r\n\0]/.test(input)) {
-        throw new StoreError("Incorrect password.", 401);
-      }
-      const valid = await verifyAdminPassword(input);
+      if (!isAdminPassword(input)) throw new StoreError("Incorrect password.", 401);
+      const credential = await readAdminCredential();
+      const valid = await verifyAdminPassword(input, credential);
       if (valid === undefined) return reply({ error: "Sign-in is busy. Try again shortly." }, 429, { "Retry-After": "2" });
       if (!valid) throw new StoreError("Incorrect password.", 401);
       const token = newSessionToken();
-      await createAdminSession(sessionTokenId(token), new Date(Date.now() + sessionDuration * 1000));
+      await createAdminSession(sessionTokenId(token, credential), new Date(Date.now() + sessionDuration * 1000));
       const response = reply({ signedIn: true });
       response.cookies.set(sessionCookie, token, { ...cookie, maxAge: sessionDuration });
       return response;
     }
     const session = await requireAdmin(request);
+    if (section === "password" && !id && method === "PUT") {
+      const { currentPassword, newPassword } = await body(request, 4096);
+      if (!isAdminPassword(currentPassword)) throw new StoreError("Enter your current password.");
+      if (!isAdminPassword(newPassword, 15) || !newPassword.trim()) {
+        throw new StoreError("Enter a new password of 15 to 300 characters on one line.");
+      }
+      const changed = await changeAdminPassword(currentPassword, newPassword, session.credential);
+      if (!changed) return reply({ error: "Password changes are busy. Try again shortly." }, 429, { "Retry-After": "2" });
+      const response = reply({ changed: true });
+      response.cookies.set(sessionCookie, "", { ...cookie, maxAge: 0 });
+      return response;
+    }
     if (section === "analytics" && !id && method === "GET") {
       const days = request.nextUrl.searchParams.get("days") ?? "30";
       if (!["7", "30", "90"].includes(days)) throw new StoreError("Choose 7, 30, or 90 days.");
@@ -311,7 +323,7 @@ async function handle(request: NextRequest, path: string[]) {
       return reply({ name }, 201);
     }
     if (section === "session" && !id && method === "DELETE") {
-      await deleteAdminSession(sessionTokenId(session));
+      await deleteAdminSession(session.sessionId);
       const response = reply({ signedIn: false });
       response.cookies.set(sessionCookie, "", { ...cookie, maxAge: 0 });
       return response;
@@ -370,7 +382,9 @@ async function route(request: NextRequest, { params }: { params: Promise<{ path:
   const area = path[0];
   const scope = area === "admin" ? "admin" : ["orders", "delivery-address", "analytics"].includes(area) ? "storefront" : "public";
   const action = area === "admin"
-    ? path[1] === "session" && request.method === "POST" ? "login" : isUpload(request) ? "upload" : "admin"
+    ? path[1] === "session" && request.method === "POST" ? "login"
+      : path[1] === "password" && request.method === "PUT" ? "password"
+        : isUpload(request) ? "upload" : "admin"
     : area === "orders" ? "order" : area === "delivery-address" ? "address" : area === "analytics" ? "analytics" : "read";
   return withAppCors(request, scope, async () => rateLimit(request, action) ?? handle(request, path));
 }

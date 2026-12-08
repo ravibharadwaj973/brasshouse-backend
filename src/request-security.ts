@@ -34,6 +34,7 @@ const limits = {
   read: { perIp: 240, total: 3000, window: minute },
   health: { perIp: 60, total: 300, window: minute },
   login: { perIp: 10, total: 60, window: 15 * minute },
+  password: { perIp: 6, total: 24, window: 15 * minute },
   order: { perIp: 10, total: 240, window: minute },
   address: { perIp: 20, total: 120, window: minute },
   admin: { perIp: 120, total: 360, window: minute },
